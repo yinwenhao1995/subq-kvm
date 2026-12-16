@@ -1,0 +1,16 @@
+# Rust 构建产物
+app/src-tauri/target/
+# Node 依赖与前端构建
+app/node_modules/
+app/dist/
+# 打包输出
+dist/
+# 运行数据、日志与测试产物
+*.log
+usb-kvm-data/
+capture-test.png
+ocr-result.md
+# 编辑器
+.vscode/
+.idea/
+.DS_Store

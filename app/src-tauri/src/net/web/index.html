@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>usb-kvm 文件互传</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f5f6f8; color: #1b1b1f;
+         font: 14px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
+  header { padding: 16px 24px; background: #fff; border-bottom: 1px solid #e5e7eb; }
+  h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
+  #crumb { font-size: 13px; color: #5f6368; min-height: 20px; }
+  #crumb a { color: #0f6cbd; text-decoration: none; cursor: pointer; }
+  #crumb a:hover { text-decoration: underline; }
+  #crumb span.sep { padding: 0 4px; color: #8a8f98; }
+  main { max-width: 960px; margin: 24px auto; padding: 0 24px; }
+  .toolbar { margin-bottom: 16px; }
+  .toolbar > * { margin-right: 8px; }
+  button, .btn { font: inherit; padding: 7px 14px; border-radius: 6px;
+                 border: 1px solid #d0d4da; background: #fff; color: #1b1b1f; cursor: pointer; }
+  button:hover, .btn:hover { background: #f0f2f5; }
+  .btn-primary { background: #0f6cbd; border-color: #0f6cbd; color: #fff; }
+  .btn-primary:hover { background: #115ea3; }
+  .drop { border: 1px dashed #c6cbd2; border-radius: 8px; padding: 14px;
+          text-align: center; color: #5f6368; margin-bottom: 16px; background: #fff; }
+  .drop.over { border-color: #0f6cbd; background: #eef5fc; color: #0f6cbd; }
+  .progress { height: 20px; background: #eef1f4; border-radius: 999px; overflow: hidden; margin-bottom: 8px; }
+  .progress-bar { height: 100%; width: 0; background: #0f6cbd; color: #fff; font-size: 11px; line-height: 20px; text-align: center; }
+  #cancel-upload { margin-bottom: 12px; }
+  .panel { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 12px; font-weight: 600; color: #5f6368;
+       padding: 8px 12px; border-bottom: 1px solid #e5e7eb; }
+  td { padding: 10px 12px; border-bottom: 1px solid #f0f1f3; vertical-align: middle; }
+  tr:last-child td { border-bottom: none; }
+  tbody tr:hover td { background: #f7f8fa; }
+  .name { cursor: pointer; color: #1b1b1f; text-decoration: none; }
+  .name:hover { color: #0f6cbd; text-decoration: underline; }
+  .name.dir::before { content: "\1F4C1  "; }
+  .meta { color: #8a8f98; font-size: 12px; white-space: nowrap; }
+  .actions { text-align: right; white-space: nowrap; }
+  .actions a, .actions button { font-size: 12px; padding: 3px 8px; margin-left: 4px; }
+  .danger { color: #b3261e; }
+  .empty { padding: 36px 12px; text-align: center; color: #8a8f98; }
+  #status { min-height: 21px; margin-top: 12px; font-size: 13px; color: #5f6368; }
+  #status.error { color: #b3261e; }
+  @media (max-width: 560px) {
+    main { padding: 0 12px; }
+    .meta.hide-sm { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>usb-kvm 文件互传</h1>
+  <div id="crumb"></div>
+</header>
+<main>
+  <div class="toolbar">
+    <label class="btn btn-primary">上传文件<input id="file" type="file" multiple style="display:none"></label>
+    <button id="mkdir" type="button">新建文件夹</button>
+    <button id="refresh" type="button">刷新</button>
+  </div>
+  <div id="drop" class="drop">把文件拖到这里上传</div>
+  <div id="progress" class="progress" style="display:none"><div id="progress-bar" class="progress-bar"></div></div>
+  <button id="cancel-upload" type="button" style="display:none">取消上传</button>
+  <div class="panel">
+    <table>
+      <thead><tr><th>名称</th><th class="hide-sm">大小</th><th class="hide-sm">修改时间</th><th></th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div id="empty" class="empty" style="display:none">这个文件夹是空的，先上传一个文件吧。</div>
+  </div>
+  <div id="status" role="status"></div>
+</main>
+<script>
+(function () {
+  "use strict";
+  var path = "";
+  var crumbEl = document.getElementById("crumb");
+  var rowsEl = document.getElementById("rows");
+  var emptyEl = document.getElementById("empty");
+  var statusEl = document.getElementById("status");
+  var fileInput = document.getElementById("file");
+  var dropEl = document.getElementById("drop");
+
+  function setStatus(message, isError) {
+    statusEl.textContent = message || "";
+    statusEl.className = isError ? "error" : "";
+  }
+
+  function enc(value) { return encodeURIComponent(value); }
+
+  function join(dir, name) { return dir ? dir + "/" + name : name; }
+
+  function formatSize(bytes) {
+    if (bytes < 1024) return bytes + " B";
+    var units = ["KB", "MB", "GB", "TB"];
+    var value = bytes;
+    var unit = "B";
+    for (var i = 0; i < units.length && value >= 1024; i++) {
+      value = value / 1024;
+      unit = units[i];
+    }
+    return value.toFixed(value >= 100 ? 0 : 1) + " " + unit;
+  }
+
+  function formatTime(ms) {
+    if (!ms) return "—";
+    var d = new Date(ms);
+    function pad(n) { return n < 10 ? "0" + n : "" + n; }
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+      " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+
+  function request(method, url, body, done) {
+    var req = new XMLHttpRequest();
+    req.open(method, url, true);
+    req.onload = function () {
+      if (req.status >= 200 && req.status < 300) done(null, req.responseText);
+      else done(new Error(req.responseText || ("HTTP " + req.status)));
+    };
+    req.onerror = function () { done(new Error("网络错误")); };
+    req.send(body || null);
+  }
+
+  function load() {
+    request("GET", "/api/list?path=" + enc(path), null, function (err, text) {
+      if (err) { setStatus("错误：" + err.message, true); return; }
+      render(JSON.parse(text));
+    });
+  }
+
+  function renderCrumb() {
+    crumbEl.innerHTML = "";
+    var root = document.createElement("a");
+    root.textContent = "根目录";
+    root.onclick = function () { path = ""; load(); };
+    crumbEl.appendChild(root);
+    var parts = path ? path.split("/") : [];
+    for (var i = 0; i < parts.length; i++) {
+      var sep = document.createElement("span");
+      sep.className = "sep";
+      sep.textContent = "/";
+      crumbEl.appendChild(sep);
+      var sub = parts.slice(0, i + 1).join("/");
+      var link = document.createElement("a");
+      link.textContent = parts[i];
+      link.setAttribute("data-sub", sub);
+      link.onclick = function () { path = this.getAttribute("data-sub"); load(); };
+      crumbEl.appendChild(link);
+    }
+  }
+
+  function actionButton(label, className, handler) {
+    var button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    if (className) button.className = className;
+    button.onclick = handler;
+    return button;
+  }
+
+  function render(entries) {
+    renderCrumb();
+    rowsEl.innerHTML = "";
+    emptyEl.style.display = entries.length ? "none" : "block";
+    for (var i = 0; i < entries.length; i++) {
+      rowsEl.appendChild(renderRow(entries[i]));
+    }
+    setStatus(entries.length + " 个项目", false);
+  }
+
+  function renderRow(entry) {
+    var tr = document.createElement("tr");
+    var tdName = document.createElement("td");
+    var nameEl = document.createElement(entry.is_dir ? "a" : "a");
+    nameEl.className = entry.is_dir ? "name dir" : "name";
+    nameEl.textContent = entry.name;
+    if (entry.is_dir) {
+      nameEl.onclick = function () { path = join(path, entry.name); load(); };
+    } else {
+      nameEl.href = "/api/download?path=" + enc(join(path, entry.name));
+    }
+    tdName.appendChild(nameEl);
+    tr.appendChild(tdName);
+
+    var tdSize = document.createElement("td");
+    tdSize.className = "meta hide-sm";
+    tdSize.textContent = entry.is_dir ? "文件夹" : formatSize(entry.size);
+    tr.appendChild(tdSize);
+
+    var tdTime = document.createElement("td");
+    tdTime.className = "meta hide-sm";
+    tdTime.textContent = formatTime(entry.modified_ms);
+    tr.appendChild(tdTime);
+
+    var tdActions = document.createElement("td");
+    tdActions.className = "actions";
+    if (entry.is_dir) {
+      var zip = document.createElement("a");
+      zip.className = "btn";
+      zip.textContent = "打包下载";
+      zip.href = "/api/zip?path=" + enc(join(path, entry.name));
+      tdActions.appendChild(zip);
+    }
+    if (!entry.is_dir) {
+      var download = document.createElement("a");
+      download.className = "btn";
+      download.textContent = "下载";
+      download.href = "/api/download?path=" + enc(join(path, entry.name));
+      tdActions.appendChild(download);
+      tdActions.appendChild(actionButton("SHA256", "", function () {
+        request("GET", "/api/hash?path=" + enc(join(path, entry.name)), null, function (err, hash) {
+          if (err) { setStatus("错误：" + err.message, true); return; }
+          setStatus(entry.name + " SHA256: " + hash, false);
+        });
+      }));
+    }
+    tdActions.appendChild(actionButton("删除", "danger", function () { remove(entry); }));
+    tr.appendChild(tdActions);
+    return tr;
+  }
+
+  function remove(entry) {
+    if (!confirm("确定删除 " + entry.name + (entry.is_dir ? "（仅空文件夹可删）" : "") + "？")) return;
+    request("DELETE", "/api/delete?path=" + enc(join(path, entry.name)), null, function (err) {
+      if (err) { setStatus("错误：" + err.message, true); return; }
+      setStatus("已删除 " + entry.name, false);
+      load();
+    });
+  }
+
+  var currentUpload = null;
+  var progressEl = document.getElementById("progress");
+  var progressBar = document.getElementById("progress-bar");
+  var cancelButton = document.getElementById("cancel-upload");
+
+  function showProgress(visible) {
+    progressEl.style.display = visible ? "block" : "none";
+    cancelButton.style.display = visible ? "inline-block" : "none";
+    if (!visible) { progressBar.style.width = "0"; progressBar.textContent = ""; }
+  }
+
+  function uploadFiles(files) {
+    if (!files || !files.length) return;
+    var index = 0;
+    function next() {
+      if (index >= files.length) { showProgress(false); setStatus("上传完成", false); load(); return; }
+      var file = files[index++];
+      setStatus("正在上传 " + file.name + "（" + index + "/" + files.length + "）…", false);
+      showProgress(true);
+      var req = new XMLHttpRequest();
+      currentUpload = req;
+      req.upload.onprogress = function (event) {
+        if (!event.lengthComputable) return;
+        var percent = Math.round((event.loaded / event.total) * 100);
+        progressBar.style.width = percent + "%";
+        progressBar.textContent = percent + "%";
+      };
+      req.onload = function () {
+        currentUpload = null;
+        if (req.status >= 200 && req.status < 300) next();
+        else { showProgress(false); setStatus("错误：上传 " + file.name + " 失败：" + (req.responseText || req.status), true); }
+      };
+      req.onerror = function () {
+        currentUpload = null;
+        showProgress(false);
+        setStatus("错误：上传 " + file.name + " 网络错误", true);
+      };
+      req.onabort = function () {
+        currentUpload = null;
+        showProgress(false);
+        setStatus("已取消上传", false);
+      };
+      req.send(file);
+    }
+    next();
+  }
+
+  cancelButton.onclick = function () { if (currentUpload) currentUpload.abort(); };
+
+  fileInput.onchange = function () {
+    uploadFiles(fileInput.files);
+    fileInput.value = "";
+  };
+
+  document.getElementById("mkdir").onclick = function () {
+    var name = prompt("新建文件夹名称");
+    if (!name) return;
+    request("POST", "/api/mkdir?path=" + enc(path) + "&name=" + enc(name), null, function (err) {
+      if (err) { setStatus("错误：" + err.message, true); return; }
+      load();
+    });
+  };
+
+  document.getElementById("refresh").onclick = function () { load(); };
+
+  dropEl.ondragover = function (event) {
+    if (event.preventDefault) event.preventDefault();
+    dropEl.className = "drop over";
+    return false;
+  };
+  dropEl.ondragleave = function () { dropEl.className = "drop"; };
+  dropEl.ondrop = function (event) {
+    if (event.preventDefault) event.preventDefault();
+    dropEl.className = "drop";
+    uploadFiles(event.dataTransfer && event.dataTransfer.files);
+    return false;
+  };
+
+  load();
+})();
+</script>
+</body>
+</html>
