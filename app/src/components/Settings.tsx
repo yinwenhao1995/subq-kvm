@@ -1,3 +1,10 @@
+// 文件：app/src/components/Settings.tsx
+// 职责：设置抽屉，按标签页集中文件互传、AI 接入、文本输入、电源/BIOS、
+// 远程操作、安全（TOTP）与审计日志的全部配置与操作入口。
+// 说明：抽屉由 App 按需挂载，关闭即卸载，所有本地状态随之丢弃；
+// 只有 settings.json 与凭据管理器里的内容会持久化。危险操作（向被控机
+// 输入、运行命令、关机/重启）在执行前都用 window.confirm 二次确认。
+
 import { useEffect, useState } from "react";
 import {
   aiChat,
@@ -30,16 +37,28 @@ import {
   type ChatMessage,
 } from "../lib/api";
 
+/** 设置抽屉的属性。 */
 interface Props {
+  /** CH9329 是否已连接；未连接时禁用依赖键鼠的操作。 */
   inputConnected: boolean;
+  /** 把提示或错误写到底部状态栏。 */
   onStatus: (message: string) => void;
+  /** 关闭抽屉（父组件卸载它）。 */
   onClose: () => void;
 }
 
+/** 抽屉里的七个标签页。 */
 type SettingsTab = "files" | "ai" | "input" | "power" | "remote" | "security" | "audit";
 
+/** 等待指定毫秒，用于按键序列之间的节奏控制。 */
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * 设置抽屉组件。
+ *
+ * props 见 {@link Props}。首次挂载时读取已保存的设置与凭据状态；
+ * 所有后端错误都通过 onStatus 交给父组件的状态栏显示。
+ */
 function Settings({ inputConnected, onStatus, onClose }: Props) {
   const [tab, setTab] = useState<SettingsTab>("ai");
 
@@ -66,6 +85,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
   const [broadcast, setBroadcast] = useState("192.168.50.255");
   const [biosRunning, setBiosRunning] = useState(false);
 
+  // 审计、文本输入、AI 看画面/闭环任务相关状态。
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [typeText, setTypeText] = useState("");
   const [runCommand, setRunCommand] = useState("");
@@ -74,6 +94,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
   const [taskPrompt, setTaskPrompt] = useState("");
   const [taskAllow, setTaskAllow] = useState(false);
   const [taskAnswer, setTaskAnswer] = useState("");
+  // 远程操作：目标主机、端口探测结果、WinRM 凭据与输出。
   const [targetHost, setTargetHost] = useState("192.168.50.2");
   const [probeResult, setProbeResult] = useState<TargetProbe | null>(null);
   const [winrmUser, setWinrmUser] = useState("");
@@ -81,14 +102,17 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
   const [winrmCommand, setWinrmCommand] = useState("whoami");
   const [winrmOutput, setWinrmOutput] = useState("");
   const [pxeRunning, setPxeRunning] = useState(false);
+  // PXE 网络启动：地址池、引导文件与 TFTP 目录。
   const [poolStart, setPoolStart] = useState("192.168.50.100");
   const [poolEnd, setPoolEnd] = useState("192.168.50.200");
   const [bootFile, setBootFile] = useState("ipxe.efi");
   const [tftpRoot, setTftpRoot] = useState("D:\\KVM-Share");
+  // 安全与凭据：USB 切换器状态、TOTP 输入及是否已保存。
   const [usbSwitch, setUsbSwitch] = useState(false);
   const [totpSecret, setTotpSecret] = useState("");
   const [totpSaved, setTotpSaved] = useState(false);
 
+  // 首次挂载读取 settings.json 与凭据状态；失败只提示，不阻塞界面。
   useEffect(() => {
     settingsLoad()
       .then((saved) => {
@@ -107,6 +131,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       .catch(() => undefined);
   }, []);
 
+  /** 把当前界面上的非敏感项整体写回 settings.json。 */
   const persistSettings = () =>
     settingsSave({
       ai_base_url: baseUrl,
@@ -118,6 +143,11 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       direct_link_interface: "以太网",
     });
 
+  /**
+   * 统一执行异步操作：失败时把中文错误写进状态栏。
+   * @param label 操作名
+   * @param action 实际的后端调用
+   */
   const run = async (label: string, action: () => Promise<unknown>) => {
     try {
       await action();
@@ -126,6 +156,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
     }
   };
 
+  /** 把文本存成共享目录里的时间戳文件（供被控机读取），成功后清空输入。 */
   const saveTextFile = () =>
     run("保存文本", async () => {
       const name = "clipboard-" + new Date().toISOString().replace(/[:.]/g, "-") + ".txt";
@@ -134,6 +165,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       onStatus("已保存到共享目录：" + path);
     });
 
+  // 向被控机模拟键入；HID 端若接在本机，文字会打到本机，因此先确认。
   const sendText = () => {
     if (!typeText) return;
     if (
@@ -150,6 +182,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
     });
   };
 
+  // 在被控机上打开 Win+R 运行框执行命令；同样先确认，避免误打到本机。
   const sendRunDialog = () => {
     if (!runCommand) return;
     if (
@@ -165,12 +198,14 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
     });
   };
 
+  /** 紧急释放所有按键，防止修饰键卡住。 */
   const releaseKeys = () =>
     run("释放按键", async () => {
       await ch9329ReleaseAll();
       onStatus("已松开所有按键");
     });
 
+  /** 执行 AI 闭环任务；无论成败最后都释放按键。 */
   const runTask = () =>
     run("AI 闭环任务", async () => {
       try {
@@ -183,6 +218,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       }
     });
 
+  /** 让视觉模型描述当前画面。 */
   const describeFrame = () =>
     run("AI 看画面", async () => {
       const answer = await aiDescribeFrame(visionPrompt);
@@ -190,6 +226,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       onStatus("AI 已看完画面");
     });
 
+  /** 探测目标主机的服务端口，结果决定 RDP 按钮是否可用。 */
   const probeHost = () =>
     run("探测目标", async () => {
       const result = await probeTarget(targetHost);
@@ -197,6 +234,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       onStatus("探测完成");
     });
 
+  /** 经 WinRM 执行关机/重启等电源命令（执行前确认）。 */
   const runWinrmPower = (command: string) => {
     if (!window.confirm("将对 " + targetHost + " 执行：" + command + "，确认？")) return;
     run("电源操作", async () => {
@@ -205,24 +243,28 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
     });
   };
 
+  /** 经 WinRM 执行任意 PowerShell，并显示输出。 */
   const runWinrm = () =>
     run("WinRM 执行", async () => {
       const output = await winrmRun(targetHost, winrmUser, winrmPassword, winrmCommand);
       setWinrmOutput(output);
     });
 
+  /** 启动 PXE（DHCP+TFTP），成功后按钮状态翻转。 */
   const startPxe = () =>
     run("启动 PXE", async () => {
       await pxeStart("192.168.50.1", poolStart, poolEnd, bootFile, tftpRoot);
       setPxeRunning(true);
     });
 
+  /** 停止 PXE 服务。 */
   const stopPxe = () =>
     run("停止 PXE", async () => {
       await pxeStop();
       setPxeRunning(false);
     });
 
+  /** 保存或清除 TOTP 密钥（空串清除），对已运行的文件服务需重启才生效。 */
   const saveTotp = () =>
     run("保存二次验证", async () => {
       await totpConfigure(totpSecret);
@@ -231,11 +273,13 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       onStatus("二次验证密钥已保存到凭据管理器（重启文件服务后生效）");
     });
 
+  /** 读取最近 100 条审计记录。 */
   const loadAudit = () =>
     run("加载日志", async () => {
       setAuditEntries(await auditRecent(100));
     });
 
+  /** 先保存设置，再以当前共享目录与监听地址启动文件服务器。 */
   const startServer = () =>
     run("启动文件服务", async () => {
       await persistSettings();
@@ -244,6 +288,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       onStatus("文件服务已启动：" + url);
     });
 
+  /** 停止文件服务器并清空展示的 URL。 */
   const stopServer = () =>
     run("停止文件服务", async () => {
       await fileServerStop();
@@ -251,6 +296,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       onStatus("文件服务已停止");
     });
 
+  /** 保存 AI 配置：Key 交给后端（凭据管理器），其余字段写 settings.json。 */
   const saveAi = () =>
     run("保存 AI 配置", async () => {
       await aiConfigure(baseUrl, apiKey || null, model, session, usageKey || undefined);
@@ -261,6 +307,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       onStatus("AI 配置已保存（密钥在 Windows 凭据管理器）");
     });
 
+  /** 从当前 AI 接口拉取模型列表。 */
   const loadModels = () =>
     run("获取模型", async () => {
       const list = await aiModels();
@@ -268,6 +315,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       onStatus("模型列表：" + list.length + " 个");
     });
 
+  /** 查询订阅额度；只展示 JSON 前 600 个字符。 */
   const loadUsage = () =>
     run("查询额度", async () => {
       const data = await aiUsage();
@@ -276,6 +324,7 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       onStatus("额度信息已更新");
     });
 
+  /** 发送一条对话消息；先把用户消息入列，失败时仍保留已发送的历史。 */
   const sendChat = () =>
     run("发送消息", async () => {
       if (!chatInput.trim()) return;
@@ -291,12 +340,17 @@ function Settings({ inputConnected, onStatus, onClose }: Props) {
       }
     });
 
+  /** 发送 Wake-on-LAN 魔术包。 */
   const wake = () =>
     run("网络唤醒", async () => {
       await wakeOnLan(mac, broadcast);
       onStatus("已发送 Wake-on-LAN 魔术包：" + mac);
     });
 
+  /**
+   * 进入 BIOS：需要 CH9329 已连接，先确认，再按计划在 8 秒内轮发
+   * Del/F2/F12/Esc；每键按下 80ms、松开后补足间隔。结束总会复位发送状态。
+   */
   const enterBios = async () => {
     if (!inputConnected) {
       onStatus("请先连接 CH9329 再进入 BIOS");

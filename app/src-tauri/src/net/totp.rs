@@ -1,14 +1,26 @@
 //! TOTP（RFC 6238）：文件服务器登录的二次验证。
+//!
+//! 纯算法模块，无 IO：HOTP 用 HMAC-SHA1 做一次性的 6 位口令，TOTP 只是按
+//! 30 秒步长把时间换算成计数器；base32 解码用于读取用户输入的共享密钥。
+//! 结果只依赖输入参数，同样的密钥与时间得到同样的口令。
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 
 /// 6 位 TOTP（30 秒步长）。
+///
+/// 参数：secret 原始密钥字节；unix_secs 当前 Unix 秒。
+/// 返回：0..1_000_000 的 6 位口令（可能小于 100000，显示时需补前导零）。
 pub fn totp(secret: &[u8], unix_secs: u64) -> u32 {
     hotp(secret, unix_secs / 30)
 }
 
 /// HOTP（RFC 4226）。
+///
+/// 参数：secret 任意长度密钥；counter 计数器。
+/// 返回：6 位动态口令。
+/// 说明：HMAC-SHA1 输出 20 字节，取最后一字节低 4 位作偏移，动态截断
+/// 4 字节并取模 1_000_000。HMAC 接受任意长度密钥，因此 expect 不会触发。
 pub fn hotp(secret: &[u8], counter: u64) -> u32 {
     let mut mac = Hmac::<Sha1>::new_from_slice(secret).expect("HMAC 支持任意长度密钥");
     mac.update(&counter.to_be_bytes());
@@ -22,6 +34,11 @@ pub fn hotp(secret: &[u8], counter: u64) -> u32 {
 }
 
 /// base32 解码（RFC 4648，忽略空格、'-' 与 '='，大小写不敏感）。
+///
+/// 参数：input 用户输入的 base32 文本。
+/// 返回：解码后的字节；遇到字母表之外的字符返回 None。
+/// 说明：填充符可以在任意位置出现并被直接跳过，不做长度校验；末尾不足
+/// 8 位的残余比特会被丢弃，因此非法但字符合法的输入也可能得到结果。
 pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let mut buffer: u32 = 0;
@@ -45,12 +62,21 @@ pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
 }
 
 /// 校验 6 位验证码，允许前后各一个时间步的时钟误差。
+///
+/// 参数：secret 原始密钥；code 用户提交的口令；unix_secs 服务器当前时间。
+/// 返回：与当前、前 30 秒或后 30 秒任一口令相同即为 true。
+/// 边界：unix_secs 小于 30 时用 saturating_sub 归零，不会下溢。
+/// 说明：比较是常数时间的普通相等，验证码本身不是机密；窗口只放宽时间，
+/// 不改变口令长度。
 pub fn valid_code(secret: &[u8], code: u32, unix_secs: u64) -> bool {
     [unix_secs.saturating_sub(30), unix_secs, unix_secs + 30]
         .iter()
         .any(|time| totp(secret, *time) == code)
 }
 
+// 测试集：TOTP/HOTP/base32 与 RFC 官方测试向量。
+// 覆盖：RFC 4226 前 10 个 HOTP 值、TOTP 的时间步换算、RFC 4648 的
+// base32 示例（含大小写与非法字符）、±1 步时钟误差窗口。
 #[cfg(test)]
 mod tests {
     use super::*;

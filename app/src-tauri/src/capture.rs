@@ -1,6 +1,10 @@
 //! 采集卡（UVC）视频采集。
 //!
 //! Windows 走 Media Foundation 后端；采集卡在系统里通常显示为 "USB3 Video"。
+//!
+//! 关键取舍：抓帧只保存采集卡输出的原始像素格式，颜色转换推迟到真正需要
+//! RGB 的慢路径（OCR、AI、存图）。格式协商先枚举设备支持列表再显式选择，
+//! 绕开 nokhwa 的帧率匹配缺陷。
 
 use std::path::Path;
 
@@ -11,18 +15,29 @@ use nokhwa::{
     Camera,
 };
 
+/// 本模块统一错误类型：任意可跨线程传递的错误装箱，便于混合 nokhwa、
+/// 图像编码与字符串错误。
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// 一帧原始画面：保持采集卡的原始像素格式，避免每帧都做 CPU 颜色转换。
 pub struct Frame {
+    /// 像素宽度。
     pub width: u32,
+    /// 像素高度。
     pub height: u32,
+    /// 原始像素格式（决定 data 的排布与每像素字节数）。
     pub format: FrameFormat,
+    /// 原始像素数据，长度由格式与分辨率决定。
     pub data: Vec<u8>,
 }
 
 impl Frame {
     /// 转成 RGB888。供 AI 截图、OCR、保存图片等慢路径按需调用。
+    ///
+    /// 返回：按行优先排列的 RGB 三通道数据，长度为宽×高×3。
+    /// 错误：非 YUYV 格式交给 nokhwa 解码，格式不受支持或数据长度不符时
+    /// 返回错误；YUYV 走本文件的定点实现，不会失败（数据不足时剩余像素为黑）。
+    /// 说明：每帧都分配新缓冲，不适合放进抓帧热路径。
     pub fn to_rgb(&self) -> Result<Vec<u8>> {
         match self.format {
             FrameFormat::YUYV => Ok(yuyv_to_rgb(&self.data, self.width as usize, self.height as usize)),
@@ -35,6 +50,10 @@ impl Frame {
     }
 }
 
+/// 初始化采集后端并请求摄像头权限。
+///
+/// 返回：无；权限结果在异步回调里只写一行日志，调用方拿不到结果。
+/// 说明：Windows 下通常直接授权；必须在使用任何设备前调用一次。
 pub fn init() {
     nokhwa::nokhwa_initialize(|granted| {
         log::info!("camera permission granted={granted}");
@@ -42,6 +61,9 @@ pub fn init() {
 }
 
 /// 枚举采集设备，返回（索引，名称）。
+///
+/// 返回：设备列表，索引可用于 open，名称用于展示（如 "USB3 Video"）。
+/// 错误：后端初始化或枚举失败时返回错误；没有设备时返回空列表而不是错误。
 pub fn list_cameras() -> Result<Vec<(CameraIndex, String)>> {
     let cams = query(ApiBackend::Auto)?;
     Ok(cams.into_iter().map(|c| (c.index().clone(), c.human_name())).collect())
@@ -49,6 +71,11 @@ pub fn list_cameras() -> Result<Vec<(CameraIndex, String)>> {
 
 /// 在设备支持的格式里挑最优：目标分辨率优先，其次 MJPEG > YUYV，
 /// 再次分辨率面积，最后帧率。
+///
+/// 参数：formats 设备支持且可解码的格式；width/height 目标分辨率。
+/// 返回：最优格式；列表为空时 None。
+/// 排序键：(是否精确命中, 是否不超过目标) > 编码 > 面积 > 帧率。
+/// 说明：元组全部相同时 max_by_key 返回列表中最后一项。
 pub fn choose_format(formats: &[CameraFormat], width: u32, height: u32) -> Option<CameraFormat> {
     formats.iter().copied().max_by_key(|f| {
         let exact = f.width() == width && f.height() == height;
@@ -73,6 +100,12 @@ pub fn choose_format(formats: &[CameraFormat], width: u32, height: u32) -> Optio
 ///
 /// nokhwa 的 `Closest` 在匹配帧率时用的是“请求的分辨率”而不是实际选中的
 /// 分辨率，采集卡上容易落到 1fps 的低速格式；这里先查询设备支持的格式再显式选择。
+///
+/// 参数：index 设备索引；width/height 期望分辨率。
+/// 返回：已打开并开始串流的 Camera，调用方负责 stop_stream。
+/// 错误：设备打不开、格式协商失败或开始串流失败时返回错误。
+/// 说明：先临时打开设备枚举格式再丢弃（drop），然后用精确格式重新打开；
+/// 枚举失败时退回 Closest 并记录警告，而不是直接失败。
 pub fn open(index: CameraIndex, width: u32, height: u32) -> Result<Camera> {
     let mut probe = Camera::new(
         index.clone(),
@@ -108,6 +141,11 @@ pub fn open(index: CameraIndex, width: u32, height: u32) -> Result<Camera> {
 }
 
 /// 取一帧原生画面（不做颜色转换）。
+///
+/// 参数：cam 已开始串流的采集设备。
+/// 返回：携带原始格式与像素数据的帧。
+/// 错误：设备断开、读帧超时时返回错误；不重试。
+/// 说明：不会改变帧率或格式配置。
 pub fn grab(cam: &mut Camera) -> Result<Frame> {
     let buffer = cam.frame()?;
     let res = buffer.resolution();
@@ -123,6 +161,12 @@ pub fn grab(cam: &mut Camera) -> Result<Frame> {
 ///
 /// 每 4 字节（Y0 U Y1 V）对应两个像素；宽度为奇数时最后一对像素跨行，
 /// 顺序写入恰好覆盖整块图像。
+///
+/// 参数：src YUYV 数据；width/height 像素尺寸。
+/// 返回：宽×高×3 的 RGB 缓冲，始终是满长向量。
+/// 边界：src 不足时剩余像素保持 0（黑）；输出写满后提前 break；
+/// 不检查 src 是否与尺寸匹配，也不报错。
+/// 说明：BT.601 有限范围→全范围，8 位定点，单像素误差通常 ≤2。
 pub fn yuyv_to_rgb(src: &[u8], width: usize, height: usize) -> Vec<u8> {
     let mut out = vec![0u8; width * height * 3];
     let mut o = 0usize;
@@ -152,6 +196,11 @@ pub fn yuyv_to_rgb(src: &[u8], width: usize, height: usize) -> Vec<u8> {
 }
 
 /// 亮度统计（均值, 方差）：方差接近 0 通常意味着纯色/黑屏/无信号。
+///
+/// 参数：frame 任意格式的帧。
+/// 返回：(均值, 方差)，取值 0..=255 与 0..≈16256；空数据返回 (0,0)。
+/// YUYV 直接取 Y 分量；其它格式先转 RGB 再取三通道平均，转换失败时按空
+/// 数据处理。方差用 E[x²]-E[x]² 计算并截断到非负，避免浮点误差产生负数。
 pub fn luma_stats(frame: &Frame) -> (f64, f64) {
     let samples: Vec<u8> = match frame.format {
         // YUYV 每 4 字节里第 0、2 字节是亮度。
@@ -199,6 +248,10 @@ pub enum ScreenKind {
 ///
 /// BIOS/POST 与引导界面通常是低分辨率，桌面则至少 720p；
 /// 方差接近 0 说明画面是纯色（多半是黑屏/无信号）。
+///
+/// 参数：width/height 分辨率；variance 亮度方差（来自 luma_stats）。
+/// 返回：Blank（无尺寸或方差 < 0.5）、Boot（低于 720p）、Desktop。
+/// 说明：只是启发式判断，BIOS 高分屏或纯色桌面可能被误判。
 pub fn classify_screen(width: u32, height: u32, variance: f64) -> ScreenKind {
     if width == 0 || height == 0 || variance < 0.5 {
         return ScreenKind::Blank;
@@ -210,6 +263,10 @@ pub fn classify_screen(width: u32, height: u32, variance: f64) -> ScreenKind {
 }
 
 /// 把一帧保存为 PNG（用于测试与截图）。/// 把一帧保存为 PNG（用于测试与截图）。
+/// 参数：path 输出文件路径；frame 要保存的帧。
+/// 返回：保存成功为 Ok(())。
+/// 错误：颜色转换失败、缓冲长度与尺寸不符、文件写入失败时返回错误。
+/// 副作用：写盘，已存在的同名文件会被 image 库覆盖。
 pub fn save_png(path: &Path, frame: &Frame) -> Result<()> {
     let rgb = frame.to_rgb()?;
     let img: image::RgbImage = image::ImageBuffer::from_raw(frame.width, frame.height, rgb)
@@ -218,6 +275,9 @@ pub fn save_png(path: &Path, frame: &Frame) -> Result<()> {
     Ok(())
 }
 
+// 测试集：画面分类、亮度统计、YUYV 转换与格式选择。
+// 另含两个 #[ignore] 的真机用例（抓帧/列格式），需要采集卡并显式 --ignored。
+// 纯逻辑用例不访问硬件，可在任何机器上运行。
 #[cfg(test)]
 mod tests {
     use super::*;

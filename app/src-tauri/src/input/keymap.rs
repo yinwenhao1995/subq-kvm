@@ -1,8 +1,17 @@
 //! Windows 虚拟键码（VK）到 USB HID / CH9329 报告的映射。
+//!
+//! 纯转换模块，无 IO：vk_to_hid/vk_to_modifier 负责单个键的查表，
+//! KeyboardState 维护“当前按住了哪些键”并输出 8 字节引导键盘报告，
+//! char_to_key/text_to_reports 按 US 布局把文本展开成按键序列。
 
 use crate::ch9329::protocol::modifier;
 
 /// 普通键：返回 HID 键盘用法码（Usage Page 0x07）。
+///
+/// 参数：vk Windows 虚拟键码。
+/// 返回：HID 用法码；修饰键、媒体键或未知键返回 None（修饰键请用
+/// vk_to_modifier 单独查询）。
+/// 说明：只覆盖 101/104 键键盘的常用键，映射表来自 USB HID 用量表。
 pub fn vk_to_hid(vk: u16) -> Option<u8> {
     let code = match vk {
         0x41..=0x5A => 0x04 + (vk - 0x41) as u8, // A-Z
@@ -58,6 +67,9 @@ pub fn vk_to_hid(vk: u16) -> Option<u8> {
 ///
 /// 通用 VK（SHIFT/CONTROL/MENU）无法区分左右，按左键处理；
 /// 全局钩子拿到扫描码后可再区分。
+///
+/// 参数：vk 虚拟键码。
+/// 返回：CH9329 报告的修饰位；不是修饰键时返回 None。
 pub fn vk_to_modifier(vk: u16) -> Option<u8> {
     let bit = match vk {
         0x10 | 0xA0 => modifier::LEFT_SHIFT,
@@ -76,12 +88,17 @@ pub fn vk_to_modifier(vk: u16) -> Option<u8> {
 /// 键盘当前状态：修饰位 + 最多 6 个同时按下的普通键（USB 引导键盘报告）。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardState {
+    /// 当前按下的修饰键位掩码。
     modifiers: u8,
+    /// 当前按下的最多 6 个普通键，0 表示空位。
     keys: [u8; 6],
 }
 
 impl KeyboardState {
     /// 按下一个键。重复按下不会产生重复项；超过 6 键的部分丢弃。
+    ///
+    /// 参数：vk 虚拟键码。修饰键更新位掩码；普通键占用第一个空位；
+    /// 未知键静默忽略。没有返回值，状态变化通过 report 读取。
     pub fn press(&mut self, vk: u16) {
         if let Some(bit) = vk_to_modifier(vk) {
             self.modifiers |= bit;
@@ -98,6 +115,9 @@ impl KeyboardState {
     }
 
     /// 松开一个键。
+    ///
+    /// 参数：vk 虚拟键码。修饰键清除对应位；普通键把对应槽位置 0；
+    /// 未按下的键或未知键不产生任何变化。
     pub fn release(&mut self, vk: u16) {
         if let Some(bit) = vk_to_modifier(vk) {
             self.modifiers &= !bit;
@@ -111,11 +131,15 @@ impl KeyboardState {
     }
 
     /// 当前报告：(修饰位, 6 个键位)。
+    ///
+    /// 返回的数组是拷贝，调用方修改它不会影响内部状态。
     pub fn report(&self) -> (u8, [u8; 6]) {
         (self.modifiers, self.keys)
     }
 
     /// 清空所有按键状态（切换控制端、断线时用）。
+    ///
+    /// 只重置本地记录，不发送任何报告；调用方仍需向 CH9329 发送全松开。
     pub fn release_all(&mut self) {
         self.modifiers = 0;
         self.keys = [0; 6];
@@ -124,6 +148,10 @@ impl KeyboardState {
 
 
 /// 单个字符 → (修饰位, HID 键码)，按 US 键盘布局。
+///
+/// 参数：ch 要输入的字符。
+/// 返回：修饰位与 HID 用法码；非 ASCII（如中文）或未收录的字符返回 None。
+/// 说明：仅支持 US 布局，输入中文需要借助 OCR/剪贴板等其它通道。
 pub fn char_to_key(ch: char) -> Option<(u8, u8)> {
     use modifier::LEFT_SHIFT as SHIFT;
     let pair = match ch {
@@ -173,10 +201,17 @@ pub fn char_to_key(ch: char) -> Option<(u8, u8)> {
 }
 
 /// 文本 → 依次要发送的 (修饰位, HID 键码)；无法映射的字符（如中文）跳过。
+///
+/// 参数：text 任意文本。
+/// 返回：每个可映射字符一项，顺序与输入一致；不可映射字符被静默丢弃，
+/// 因此结果长度可能小于字符数。
 pub fn text_to_reports(text: &str) -> Vec<(u8, u8)> {
     text.chars().filter_map(char_to_key).collect()
 }
 
+// 测试集：VK→HID 映射、修饰位、键盘状态机与文本展开。
+// 覆盖：字母数字与常用键的用法码、左右修饰键、按下/松开/重复按下、
+// 6 键上限、release_all、文本到报告的序列以及未知键忽略。
 #[cfg(test)]
 mod tests {
     use super::*;

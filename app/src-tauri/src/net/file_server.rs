@@ -1,14 +1,25 @@
 //! 直连网线上的 HTTP 文件服务器：网页界面 + 目录浏览 / 上传 / 下载 / 新建目录 / 删除。
+//!
+//! 安全模型：所有路径先经过 sanitize_rel 限制在共享根目录内；可选的访问令牌
+//! 通过 Cookie、X-Auth-Token 头或首页 ?token= 提交，可再叠加 TOTP 验证码；
+//! 令牌比较使用常数时间算法。写操作（上传/新建/删除）在只读模式下统一拒绝。
+//! 额外提供 Range 下载、SHA-256 校验与整目录 zip 打包。
 
 use std::path::{Component, Path, PathBuf};
 
 /// Windows 保留设备名（带扩展名也算）。
+/// 用于拒绝 "CON"、"nul.txt" 这类会被系统解释为设备的名字。
 const RESERVED_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 /// 单个文件/目录名是否合法（不允许分隔符、通配符、备用数据流、保留设备名）。
+///
+/// 参数：name 单个路径段（不是相对路径）。
+/// 返回：非空、不是 "."/".."、不以点或空格结尾、不含控制字符或
+/// `/ \ : * ? " < > |`、且主干不是保留设备名时为 true。
+/// 说明：只做名字层面的检查，是否越界由 sanitize_rel 负责。
 pub fn is_valid_entry_name(name: &str) -> bool {
     if name.is_empty() || name == "." || name == ".." {
         return false;
@@ -29,6 +40,11 @@ pub fn is_valid_entry_name(name: &str) -> bool {
 /// 把网页传来的相对路径清成安全的相对路径。
 ///
 /// 绝对路径、盘符、UNC、父目录（`..`）、非法文件名一律返回 `None`。
+///
+/// 参数：rel 网页传来的相对路径（可为空串表示根目录）。
+/// 返回：安全的相对路径；空串得到空 PathBuf，"." 段被丢弃。
+/// 说明：各段再经过 is_valid_entry_name 检查；不检查目标是否真实存在，
+/// 也不跟随符号链接（调用方在访问时自行承担）。
 pub fn sanitize_rel(rel: &str) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for comp in Path::new(rel).components() {
@@ -68,6 +84,7 @@ use tokio_util::io::ReaderStream;
 /// 共享文件服务器：共享根目录 + 可选访问令牌。
 #[derive(Clone)]
 pub struct FileServer {
+    /// 已 canonicalize 的共享根目录，所有请求都被限制在它之内。
     root: Arc<PathBuf>,
     /// 访问令牌；None 表示不认证（只用于测试或本机脚本）。
     token: Option<Arc<String>>,
@@ -79,6 +96,12 @@ pub struct FileServer {
 
 impl FileServer {
     /// 打开共享目录（不存在则创建）；token 为 None 时不认证。
+    ///
+    /// 参数：root 共享目录；token 可选的访问令牌。
+    /// 错误：创建目录或 canonicalize 失败时返回 io 错误（例如路径不存在
+    /// 盘符）。
+    /// 说明：canonicalize 后保存绝对路径，后续拼接不会再受工作目录影响；
+    /// 默认非只读、未启用 TOTP。
     pub fn new(root: impl Into<PathBuf>, token: Option<String>) -> std::io::Result<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
@@ -91,28 +114,42 @@ impl FileServer {
     }
 
     /// 启用 TOTP 二次验证：登录时除令牌外还要验证码。
+    ///
+    /// 参数：secret 原始密钥字节。
+    /// 返回：修改后的服务器（链式调用）。验证码允许 ±1 个时间步误差。
     pub fn with_totp(mut self, secret: Vec<u8>) -> Self {
         self.totp_secret = Some(Arc::new(secret));
         self
     }
 
     /// 设为只读模式（只允许浏览和下载）。
+    ///
+    /// 返回：修改后的服务器。只影响上传、新建目录和删除三个接口。
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
     }
 
     /// 当前访问令牌。
+    ///
+    /// 返回：配置的令牌；未配置认证时为 None。调用方负责不要在日志中打印它。
     pub fn token(&self) -> Option<&str> {
         self.token.as_deref().map(String::as_str)
     }
 
     /// 共享根目录。
+    ///
+    /// 返回：canonicalize 后的绝对路径。
     pub fn root(&self) -> &Path {
         &self.root
     }
 
     /// 构造 HTTP 路由（可挂到任意监听地址）。
+    ///
+    /// 返回：带全部接口与认证中间件的 Router。中间件对 "/" 同样生效，
+    /// 因此未登录时首页会显示登录页或 401，而不是目录页面。
+    /// 接口：GET /（网页）、/api/list、/api/download、/api/hash、/api/zip；
+    /// PUT /api/upload；POST /api/mkdir；DELETE /api/delete。
     pub fn router(&self) -> Router {
         Router::new()
             .route("/", get(index))
@@ -128,10 +165,18 @@ impl FileServer {
     }
 
     /// 在给定监听器上提供服务，直到任务被中止。
+    ///
+    /// 参数：listener 已绑定的 TCP 监听器（地址由调用方决定）。
+    /// 返回：正常关闭时 Ok；accept 出错时 Err。
+    /// 说明：没有内置关机信号，调用方通过中止/取消任务来停止；
+    /// 被中止时未完成的请求会随运行时一起结束。
     pub async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
         axum::serve(listener, self.router()).await
     }
 
+    /// 把请求里的相对路径解析成根目录下的绝对路径。
+    ///
+    /// 返回：非法路径（绝对路径、..、非法名字）时 400。
     fn resolve(&self, rel: &str) -> Result<PathBuf, ApiError> {
         let rel = sanitize_rel(rel).ok_or_else(|| ApiError::bad_request("非法路径"))?;
         Ok(self.root.join(rel))
@@ -141,18 +186,24 @@ impl FileServer {
 /// 目录项。
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Entry {
+    /// 文件名（不含父目录）。
     pub name: String,
+    /// 是否目录。
     pub is_dir: bool,
+    /// 字节大小；目录的大小由文件系统决定，不具意义。
     pub size: u64,
+    /// 修改时间（Unix 毫秒）；读取失败或早于 1970 时为 None。
     pub modified_ms: Option<u64>,
 }
 
+/// 只带 path 的查询参数；缺省为空串（根目录）。
 #[derive(Deserialize, Default)]
 struct PathQuery {
     #[serde(default)]
     path: String,
 }
 
+/// 带 path 与 name 的查询参数（上传、新建目录）。
 #[derive(Deserialize)]
 struct NameQuery {
     #[serde(default)]
@@ -160,10 +211,16 @@ struct NameQuery {
     name: String,
 }
 
+/// 首页：返回内嵌的网页界面（具体交互由 INDEX_HTML 里的脚本完成）。
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
+/// 列出目录内容。
+///
+/// 返回：目录优先、同类按名称排序的 JSON 数组。
+/// 错误：路径非法 400；目录不存在或无权限时按 io 错误映射（404/403）。
+/// 说明：单个条目的元数据读取失败会被跳过，而不是让整个请求失败。
 async fn list(
     State(srv): State<FileServer>,
     Query(q): Query<PathQuery>,
@@ -190,6 +247,12 @@ async fn list(
     Ok(Json(entries))
 }
 
+/// 下载文件，支持单段 Range。
+///
+/// 返回：带 Content-Disposition（RFC 5987 文件名）的流式响应；请求了
+/// 合法 Range 时为 206 并带 Content-Range，否则 200 全量。
+/// 错误：路径非法或不是文件 400；文件不存在 404。
+/// 说明：Range 解析失败时静默退回全量下载，而不是返回 416。
 async fn download(
     State(srv): State<FileServer>,
     Query(q): Query<PathQuery>,
@@ -240,6 +303,12 @@ async fn download(
 }
 
 /// 解析单段 HTTP Range（bytes=start-end / start- / -suffix），返回闭区间。
+///
+/// 参数：value 请求头原文；total 文件总长度。
+/// 返回：合法的 (start, end)（含两端）；多段、单位不是 bytes、越界、
+/// 结束小于开始、空文件或后缀长度为 0 时返回 None。
+/// 说明：end 会被截断到 total-1；只解析第一段，忽略逗号后的内容。
+/// 缺少 start 时按后缀处理（从末尾倒数）。
 pub fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
     let spec = value.strip_prefix("bytes=")?;
     let (start, end) = spec.split_once('-')?;
@@ -269,6 +338,11 @@ pub fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {
 }
 
 /// 计算文件的 SHA-256（十六进制），用于传输校验。
+///
+/// 返回：64 位小写十六进制摘要。
+/// 错误：路径非法/不是文件 400；读取失败按 500 或 400 返回。
+/// 说明：哈希在 spawn_blocking 线程中执行，64KB 缓冲分块读取，
+/// 大文件不会阻塞异步运行时内存。
 async fn hash_file(
     State(srv): State<FileServer>,
     Query(q): Query<PathQuery>,
@@ -303,6 +377,12 @@ async fn hash_file(
     .map_err(ApiError::bad_request)
 }
 
+/// 上传一个文件（请求体即文件内容）。
+///
+/// 返回：成功时为 200。
+/// 错误：只读模式 403；文件名非法 400；目标目录不存在 404；
+/// 同名文件已存在 409（绝不覆盖）。
+/// 说明：边读边写，不限制大小；若中途出错，已写入的部分文件会留在磁盘上。
 async fn upload(
     State(srv): State<FileServer>,
     Query(q): Query<NameQuery>,
@@ -340,6 +420,11 @@ async fn upload(
     Ok(StatusCode::OK)
 }
 
+/// 在指定目录下新建子目录。
+///
+/// 返回：成功时为 200。
+/// 错误：只读模式 403；目录名非法 400；父目录不存在 404；
+/// 同名目录已存在 409。只创建一层，父目录必须已存在。
 async fn mkdir(
     State(srv): State<FileServer>,
     Query(q): Query<NameQuery>,
@@ -357,6 +442,13 @@ async fn mkdir(
     Ok(StatusCode::OK)
 }
 
+/// 删除文件或空目录。
+///
+/// 返回：成功时为 200。
+/// 错误：只读模式 403；路径非法 400；试图删除共享根目录 400；
+/// 目标不存在 404；目录非空时返回 io 错误（500）。
+/// 说明：用 symlink_metadata，符号链接本身被删除而不跟随目标；
+/// 只删空目录，避免一次请求删掉整棵树。
 async fn delete_entry(
     State(srv): State<FileServer>,
     Query(q): Query<PathQuery>,
@@ -381,6 +473,9 @@ async fn delete_entry(
 }
 
 /// RFC 5987/8187 的 UTF-8 百分号编码（用于中文文件名）。
+///
+/// 返回：仅保留字母数字与 -._~，其余字节按大写十六进制百分号编码；
+/// 非 ASCII 文件名因此也能安全放进响应头。
 pub fn encode_rfc5987(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
@@ -403,6 +498,12 @@ pub struct FileServerHandle {
 }
 
 /// 认证中间件：校验 Cookie 或 X-Auth-Token；首页可用 ?token= 登录。
+///
+/// 流程：未配置令牌时直接放行；Cookie kvm_token 或 X-Auth-Token 正确即放行；
+/// 首页 "/" 允许用 ?token=（启用 TOTP 时还需 ?code=）登录，成功后下发
+/// HttpOnly、SameSite=Strict 的 Cookie；其它情况首页显示登录页（200），
+/// 其余路径返回 401。
+/// 说明：令牌比较是常数时间的；错误令牌不会提示“接近正确”。
 async fn require_token(State(srv): State<FileServer>, request: Request, next: Next) -> Response {
     let Some(expected) = srv.token.as_deref() else {
         return next.run(request).await;
@@ -472,6 +573,9 @@ fn now_secs() -> u64 {
 }
 
 /// 定长比较，避免按前缀泄露令牌。
+///
+/// 返回：长度不同立即 false（长度本身会泄露），否则逐字节异或累加，
+/// 全部相同才为 true。内容比较与提前返回无关，耗时只取决于长度。
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -514,11 +618,14 @@ const LOGIN_HTML: &str = r#"<!doctype html>
 /// 接口错误：统一转成（状态码, 说明）响应。
 #[derive(Debug)]
 struct ApiError {
+    /// 返回给客户端的 HTTP 状态码。
     status: StatusCode,
+    /// 返回给客户端的说明文本（可能包含底层 io 错误）。
     message: String,
 }
 
 impl ApiError {
+    /// 400：参数或路径不合法。
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -526,6 +633,7 @@ impl ApiError {
         }
     }
 
+    /// 403：只读模式或权限不足。
     fn forbidden(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
@@ -533,6 +641,7 @@ impl ApiError {
         }
     }
 
+    /// 409：目标已存在。
     fn conflict(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
@@ -540,6 +649,7 @@ impl ApiError {
         }
     }
 
+    /// 500：内部错误（例如响应构造失败）。
     fn internal(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -547,6 +657,8 @@ impl ApiError {
         }
     }
 
+    /// 把 io 错误映射成合适的状态码：NotFound→404、PermissionDenied→403、
+    /// AlreadyExists→409，其余→500；原始错误文本保留在 message 里。
     fn from_io(error: std::io::Error) -> Self {
         let status = match error.kind() {
             std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
@@ -561,6 +673,7 @@ impl ApiError {
     }
 }
 
+// 统一输出：状态码 + 纯文本说明，调用方无需逐个处理。
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, self.message).into_response()
@@ -569,6 +682,12 @@ impl IntoResponse for ApiError {
 
 
 /// 把目录打包成 zip（内存中，限制总大小）。
+///
+/// 参数：root 要打包的目录。
+/// 返回：完整 zip 字节。
+/// 错误：读取目录/文件失败，或未压缩总大小超过 256MB 时返回字符串错误。
+/// 说明：整个压缩包在内存中构建，只适合中小目录；用显式栈迭代，避免深目录
+/// 递归；条目名统一用 "/" 并去掉根前缀；符号链接按 metadata 结果处理。
 fn zip_dir(root: &Path) -> Result<Vec<u8>, String> {
     use std::io::Write as _;
 
@@ -614,6 +733,10 @@ fn zip_dir(root: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// 把整个目录打包成 zip 下载。
+///
+/// 返回：Content-Type 为 application/zip 的附件响应，文件名为目录名.zip。
+/// 错误：路径非法或不是目录 400；打包失败 400/500。
+/// 说明：打包在 spawn_blocking 中完成，期间整个 zip 驻留内存。
 async fn download_zip(
     State(srv): State<FileServer>,
     Query(q): Query<PathQuery>,
@@ -649,6 +772,11 @@ async fn download_zip(
 }
 
 /// 把文本写进共享目录（无法直接键入的非 ASCII 文本用），返回文件路径。
+///
+/// 参数：dir 目标目录（不存在会创建）；name 文件名；text 内容。
+/// 返回：写入的文件绝对路径（由 dir 决定）。
+/// 错误：文件名非法时 InvalidInput；建目录或写文件失败时返回 io 错误。
+/// 说明：同名文件会被静默覆盖（std::fs::write 会截断）。
 pub fn write_share_text(dir: &Path, name: &str, text: &str) -> std::io::Result<PathBuf> {
     if !is_valid_entry_name(name) {
         return Err(std::io::Error::new(
@@ -665,6 +793,9 @@ pub fn write_share_text(dir: &Path, name: &str, text: &str) -> std::io::Result<P
 /// 网页界面：目录浏览、上传、下载、新建目录、删除（兼容 IE11）。
 const INDEX_HTML: &str = include_str!("web/index.html");
 
+// 测试集：路径与文件名校验。
+// 覆盖：合法相对路径、越权路径（..、绝对路径、盘符、UNC、数据流）被拒、
+// 合法与非法条目名。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +835,7 @@ mod tests {
         }
     }
 }
+    // 注意：本用例位于 tests 模块之外（历史遗留的顶层函数），仍由测试框架收集。
     #[test]
     fn parses_http_range_specs() {
         assert_eq!(parse_range("bytes=0-3", 10), Some((0, 3)));
@@ -718,6 +850,10 @@ mod tests {
     }
 
 
+// 测试集：真实 HTTP 往返（本地临时目录 + TcpListener）。
+// 覆盖：列表/上传/下载/新建/删除、首页、路径穿越与覆盖拒绝、令牌认证
+// （Cookie、查询参数、请求头）、zip 下载、Range 与 SHA-256、只读模式、
+// 文本写入共享目录、TOTP 登录。每个用例结束都 abort 服务并清理临时目录。
 #[cfg(test)]
 mod server_tests {
     use super::*;

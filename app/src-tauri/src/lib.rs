@@ -1,3 +1,5 @@
+//! 库 crate 根：组装所有后端模块并启动 Tauri 应用。
+
 pub mod ai;
 pub mod audit;
 pub mod capture;
@@ -9,6 +11,14 @@ pub mod settings;
 
 use tauri::Manager;
 
+/// 启动 Tauri 应用：注册共享状态、全部前端命令与生命周期回调，然后进入事件循环。
+///
+/// 参数：无。
+/// 返回：无；通过 `.run(...)` 阻塞当前线程，直到窗口全部关闭或进程退出。
+/// 错误：构建失败时 `.expect(...)` 会 panic；插件初始化失败由 setup 闭包以
+/// `?` 返回错误，最终同样使启动失败。
+/// 副作用：创建窗口与 WebView；退出时调用 `AppState::release_all()` 释放
+/// CH9329 上仍按住的键鼠，避免远程电脑按键卡死。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()

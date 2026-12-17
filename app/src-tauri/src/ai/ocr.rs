@@ -1,4 +1,8 @@
 //! 本机 OCR：Xiaomi-OCR-0（llama.cpp，OpenAI 兼容接口，默认 127.0.0.1:18701）。
+//!
+//! 把采集到的 PNG 帧编码成 data URL，按 OpenAI 多模态消息格式发给本机
+//! llama.cpp 服务，取回 Markdown 文本。纯本地、不上传云端；服务未启动时
+//! 连接失败会作为中文错误返回。
 
 use base64::Engine;
 use serde::Deserialize;
@@ -7,8 +11,10 @@ use serde::Deserialize;
 pub const DEFAULT_OCR_URL: &str = "http://127.0.0.1:18701/v1";
 /// 默认 OCR 模型名。
 pub const DEFAULT_OCR_MODEL: &str = "xiaomi-ocr-0";
+// 注意：地址要带 /v1；recognize_png 会在此基础上拼 /chat/completions。
 
 /// OCR 任务类型（对应官方提示词）。
+/// 每种任务对应一条固定的英文提示词，由 prompt 返回并原样发给模型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcrTask {
     /// 整篇转 Markdown（默认）。
@@ -25,6 +31,9 @@ pub enum OcrTask {
 
 impl OcrTask {
     /// 从界面传来的字符串解析，未知值返回 None。
+    ///
+    /// 参数：value 界面传来的小写标识（doc/text/table/formula/kie）。
+    /// 返回：对应任务；大小写敏感，未知值返回 None 由调用方决定默认值。
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "doc" => Some(Self::Doc),
@@ -37,6 +46,9 @@ impl OcrTask {
     }
 
     /// 官方提示词。
+    ///
+    /// 返回：与任务一一对应的静态英文提示词，直接作为多模态消息的文本段发送；
+    /// 修改它会改变模型输出的格式（Markdown/OTSL/LaTeX）。
     pub fn prompt(self) -> &'static str {
         match self {
             Self::Doc => "Extract all information from the main body of the document image and represent it in markdown format, ignoring headers and footers. Tables should be expressed in OTSL format, formulas in the document should be represented using LATEX format, and the parsing should be organized according to the reading order.",
@@ -48,16 +60,19 @@ impl OcrTask {
     }
 }
 
+/// OpenAI 兼容的响应外层；只关心第一个 choice。
 #[derive(Deserialize)]
 struct OcrResponse {
     choices: Vec<OcrChoice>,
 }
 
+/// 单个候选回复。
 #[derive(Deserialize)]
 struct OcrChoice {
     message: OcrMessage,
 }
 
+/// 回复消息本体；content 即识别出的 Markdown。
 #[derive(Deserialize)]
 struct OcrMessage {
     content: String,
@@ -65,13 +80,19 @@ struct OcrMessage {
 
 /// 本机 OCR 客户端。
 pub struct LocalOcr {
+    /// 复用的 HTTP 客户端（内部连接池）。
     http: reqwest::Client,
+    /// 服务基址，末尾斜杠会被自动去掉。
     base_url: String,
+    /// 请求里携带的模型名。
     model: String,
 }
 
 impl LocalOcr {
     /// 指定服务基址（例如 http://127.0.0.1:18701/v1）。
+    ///
+    /// 参数：base_url 任意可转成 String 的地址。
+    /// 说明：只保存配置，不发起连接；模型名固定为 DEFAULT_OCR_MODEL。
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             http: reqwest::Client::new(),
@@ -81,11 +102,21 @@ impl LocalOcr {
     }
 
     /// 使用默认本机地址。
+    ///
+    /// 等价于 new(DEFAULT_OCR_URL)，即 127.0.0.1:18701/v1。
     pub fn default_local() -> Self {
         Self::new(DEFAULT_OCR_URL)
     }
 
     /// 识别一张 PNG，返回 Markdown 文本。
+    ///
+    /// 参数：png 图像原始字节（必须真是 PNG）；task 决定提示词与输出格式。
+    /// 返回：模型回复的 content。
+    /// 错误：服务连不上、HTTP 状态非 2xx、响应不是预期 JSON、choices 为空时
+    /// 返回中文错误串；非 2xx 时错误里带状态码和最多 200 字符的响应体。
+    /// 副作用：base64 编码整张图后发起一次 POST 请求；不写文件、不缓存。
+    /// 说明：请求设置了 temperature=0、max_tokens=4096、stream=false，
+    /// 未设置显式超时，服务卡住时会一直等待。
     pub async fn recognize_png(&self, png: &[u8], task: OcrTask) -> Result<String, String> {
         let data = base64::engine::general_purpose::STANDARD.encode(png);
         let body = serde_json::json!({
@@ -130,6 +161,9 @@ impl LocalOcr {
     }
 }
 
+// 测试集：OCR 请求构造与响应解析（本地 axum mock，不连真模型）。
+// 覆盖：请求体中的模型名、data URL 前缀、提示词被正确发送；官方提示词
+// 与任务解析。
 #[cfg(test)]
 mod tests {
     use super::*;

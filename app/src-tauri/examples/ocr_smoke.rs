@@ -1,4 +1,7 @@
 //! 本机 OCR 冒烟：抓一帧采集画面 → PNG → 本地 OCR 服务。
+//!
+//! 手动冒烟，依赖采集卡与 127.0.0.1:18701 的 OCR 服务；任一步失败都会
+//! panic。成功后打印格式信息与最多 12 行 OCR 文本，便于快速判断链路是否可用。
 
 use app_lib::ai::ocr::{LocalOcr, OcrTask};
 use app_lib::capture;

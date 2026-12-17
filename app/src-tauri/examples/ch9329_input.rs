@@ -4,6 +4,10 @@
 //!   ch9329_input keys <text>        输入小写字母/数字/空格/.-
 //!   ch9329_input select-all-copy    Ctrl+A Ctrl+C
 //!   ch9329_input mouse <dx> <dy>    相对鼠标移动
+//!
+//! 手动注入示例：HID 端接在本机时按键会在本机真实生效，运行前请把焦点
+//! 放到预期窗口。串口打不开会 panic；不支持的字符只跳过并提示。
+//! 结束时统一发送全松开，避免按键卡住。
 
 use std::thread::sleep;
 use std::time::Duration;

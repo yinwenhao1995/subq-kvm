@@ -1,9 +1,16 @@
 //! 电源控制：Wake-on-LAN 魔术包与进入 BIOS 的按键计划。
+//!
+//! 两部分互相独立：魔术包通过 UDP 广播唤醒被控机（有真实网络副作用）；
+//! BIOS 按键计划只是纯数据与计算，实际按键由输入模块按计划发送。
 
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
 /// 解析 MAC 地址：支持 "AA:BB:CC:DD:EE:FF"、"AA-BB-..." 与 12 位十六进制。
+///
+/// 参数：text 用户输入的 MAC 文本，冒号与连字符会被忽略。
+/// 返回：6 字节 MAC；长度不是 12 位十六进制或含非法字符时返回 None。
+/// 说明：大小写均可，其它分隔符（如空格）不被接受。
 pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
     let hex: String = text.chars().filter(|c| *c != ':' && *c != '-').collect();
     if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -17,6 +24,9 @@ pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
 }
 
 /// Wake-on-LAN 魔术包：6 个 0xFF + MAC 重复 16 次。
+///
+/// 参数：mac 目标网卡地址。
+/// 返回：固定 102 字节（6 + 6×16）的魔术包。
 pub fn magic_packet(mac: [u8; 6]) -> [u8; 102] {
     let mut packet = [0u8; 102];
     packet[..6].fill(0xFF);
@@ -27,6 +37,11 @@ pub fn magic_packet(mac: [u8; 6]) -> [u8; 102] {
 }
 
 /// 通过 UDP 发送魔术包，返回发送的字节数。
+///
+/// 参数：mac 目标网卡；target 广播或单播地址；port 通常为 9 或 7。
+/// 返回：实际发送的字节数（正常为 102）。
+/// 错误：本机绑定套接字、开启广播或发送失败时返回 io::Error。
+/// 副作用：绑定临时端口并向网络发出一个 UDP 包，不等待对方响应。
 pub fn send_magic_packet(mac: [u8; 6], target: Ipv4Addr, port: u16) -> std::io::Result<usize> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     socket.set_broadcast(true)?;
@@ -46,6 +61,7 @@ pub struct BiosEntryPlan {
     pub duration: Duration,
 }
 
+// 默认计划：8 秒内每 600ms 轮发一次 Del/F2/F12/Esc，覆盖常见厂商的进入键。
 impl Default for BiosEntryPlan {
     fn default() -> Self {
         Self {
@@ -58,6 +74,9 @@ impl Default for BiosEntryPlan {
 
 impl BiosEntryPlan {
     /// 总共要发送多少次按键。
+    ///
+    /// 返回：duration 除以 interval 向下取整；interval 为 0 时返回 0，
+    /// 避免除零。毫秒精度，不足一次按键的余量被丢弃。
     pub fn presses(&self) -> usize {
         if self.interval.is_zero() {
             return 0;
@@ -66,11 +85,18 @@ impl BiosEntryPlan {
     }
 
     /// 第 n 次要发送的键（按键列表轮换）。
+    ///
+    /// 参数：n 从 0 开始的序号（超过列表长度自动回绕）。
+    /// 返回：Windows 虚拟键码。
+    /// Panics：keys 为空时取模会除零 panic；构造计划时必须保证至少一个键。
     pub fn key_at(&self, n: usize) -> u16 {
         self.keys[n % self.keys.len()]
     }
 }
 
+// 测试集：MAC 解析、魔术包结构、UDP 实际收发与 BIOS 按键计划。
+// 覆盖：三种 MAC 写法与非法输入、102 字节包内容、本地 UDP 回环收到的
+// 字节一致、默认计划包含常见进入键且按键按列表轮换。
 #[cfg(test)]
 mod tests {
     use super::*;

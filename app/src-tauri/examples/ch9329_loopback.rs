@@ -1,5 +1,9 @@
 //! CH9329 键盘回环：安装全局钩子（全部放行），通过 CH9329 发送 ScrollLock，
 //! 看钩子是否收到系统级按键事件。ScrollLock 没有文本副作用。
+//!
+//! 手动回环诊断：串口找不到或打不开会直接 panic；命令行参数按十六进制
+//! 解析为 HID 用法码，缺省为 ScrollLock(0x47)。钩子只记录不拦截，
+//! 800ms 后打印收到的事件并强制退出。
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

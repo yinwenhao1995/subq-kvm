@@ -1,4 +1,7 @@
 //! 直连网线：静态 IP 配置助手、对端地址推导与 RDP/SMB 命令生成。
+//!
+//! 本模块只计算与校验，不执行任何命令：netsh 参数由前端确认后再交给
+//! 命令层运行。默认主控端 192.168.50.1/24，被控端建议 .2。
 
 use std::net::Ipv4Addr;
 
@@ -15,6 +18,9 @@ pub struct DirectLink {
 
 impl DirectLink {
     /// 默认配置：192.168.50.1/24。
+    ///
+    /// 返回：网卡名“以太网”的配置；网卡名只是初始值，用户应按实际
+    /// 接口名修改后再校验。
     pub fn default_config() -> Self {
         Self {
             interface: "以太网".into(),
@@ -24,6 +30,10 @@ impl DirectLink {
     }
 
     /// 校验配置是否可用于直连链路。
+    ///
+    /// 返回：合法时 Ok(())。
+    /// 错误：网卡名为空白、前缀不在 8..=30、地址不是私有地址、
+    /// 地址为 0.0.0.0 或广播地址时返回中文错误说明。
     pub fn validate(&self) -> Result<(), String> {
         if self.interface.trim().is_empty() {
             return Err("网卡名称不能为空".into());
@@ -41,6 +51,9 @@ impl DirectLink {
     }
 
     /// 子网掩码。
+    ///
+    /// 返回：按前缀长度计算的点分掩码；前缀大于 32 时返回 None。
+    /// 前缀为 0 时掩码为 0.0.0.0（特意单独处理，避免移位 32 位）。
     pub fn mask(&self) -> Option<Ipv4Addr> {
         if self.prefix > 32 {
             return None;
@@ -54,6 +67,9 @@ impl DirectLink {
     }
 
     /// 被控端建议地址：主控地址 +1，必须仍在同一子网且不是广播地址。
+    ///
+    /// 返回：建议地址；掩码非法、地址加一溢出、或加一后到达/越过
+    /// 广播地址时返回 None。
     pub fn peer_address(&self) -> Option<Ipv4Addr> {
         let mask = u32::from(self.mask()?);
         let network = u32::from(self.address) & mask;
@@ -66,6 +82,11 @@ impl DirectLink {
     }
 
     /// netsh 命令（需要管理员）：设置静态地址并关闭 DNS。
+    ///
+    /// 返回：两条命令的参数数组（不含 "netsh" 本身），依次设置静态
+    /// 地址和静态 DNS "none"。
+    /// 说明：只生成命令，不执行；掩码非法时退回 255.255.255.0。
+    /// 真正修改网络配置需要管理员权限。
     pub fn apply_commands(&self) -> Vec<Vec<String>> {
         let mask = self.mask().unwrap_or(Ipv4Addr::new(255, 255, 255, 0));
         let address = self.address.to_string();
@@ -94,6 +115,9 @@ impl DirectLink {
     }
 
     /// netsh 命令：恢复为 DHCP。
+    ///
+    /// 返回：两条命令参数数组，分别把地址与 DNS 恢复为自动获取。
+    /// 与 apply_commands 一样只生成不执行。
     pub fn dhcp_commands(&self) -> Vec<Vec<String>> {
         vec![
             cmd(&[
@@ -116,16 +140,23 @@ impl DirectLink {
     }
 }
 
+/// 把参数片段转成 String 数组，便于作为进程参数使用。
 fn cmd(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|part| (*part).to_string()).collect()
 }
 
 /// RDP 连接参数（交给 mstsc）。
+///
+/// 参数：host 目标地址。
+/// 返回：只含 /v:host 的参数数组，不含 mstsc 本身。
 pub fn rdp_args(host: &str) -> Vec<String> {
     vec![format!("/v:{host}")]
 }
 
 /// 共享名是否合法（字母数字、下划线、短横线）。
+///
+/// 返回：非空、不超过 80 字节且字符全部合法时为 true。
+/// 说明：长度按字节计，中文等非 ASCII 字符一律不合法。
 pub fn is_valid_share_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 80
@@ -135,12 +166,19 @@ pub fn is_valid_share_name(name: &str) -> bool {
 }
 
 /// 盘符是否合法，如 "Z:"。
+///
+/// 返回：恰好两个字符、首字符为 ASCII 字母、次字符为冒号时为 true。
+/// 大小写均可；"ZZ:"、"Z" 均不合法。
 pub fn is_valid_drive(drive: &str) -> bool {
     let bytes = drive.as_bytes();
     bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 /// 被控端映射主控端共享目录的命令（net use）。
+///
+/// 参数：host 主控端地址；share 共享名；drive 被控端盘符。
+/// 返回：可直接执行的 net use 命令文本，带 /persistent:no 避免开机重连。
+/// 错误：共享名或盘符不合法时返回中文错误，不会拼接出危险命令。
 pub fn smb_mount_command(host: &Ipv4Addr, share: &str, drive: &str) -> Result<String, String> {
     if !is_valid_share_name(share) {
         return Err(format!("共享名不合法: {share}"));
@@ -152,6 +190,9 @@ pub fn smb_mount_command(host: &Ipv4Addr, share: &str, drive: &str) -> Result<St
     Ok(format!("net use {drive} {unc} /persistent:no"))
 }
 
+// 测试集：直连配置的校验、地址推导与命令拼装。
+// 覆盖：默认配置合法、公网地址/非法前缀/空网卡名被拒、对端地址避免
+// 广播地址、netsh 静态与 DHCP 命令参数、RDP 参数、共享名与盘符校验。
 #[cfg(test)]
 mod tests {
     use super::*;

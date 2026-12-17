@@ -1,4 +1,9 @@
 //! 全局键鼠钩子：把 rdev 事件映射成 KVM 输入，并识别切换热键。
+//!
+//! 分三层：key_to_vk/button_to_ch9329 做单个按键的编码转换；
+//! convert_event 把 rdev 事件裁剪成 KVM 关心的 HookEvent；
+//! spawn_grab 在独立线程里安装全局钩子，由回调决定每个事件是转发
+//! 给被控机还是留给本机。
 
 use rdev::{Button, Event, EventType, Key};
 
@@ -16,6 +21,11 @@ pub enum HookEvent {
 }
 
 /// rdev 的按键映射到 Windows 虚拟键码，复用 keymap 的 HID 映射。
+///
+/// 参数：key rdev 的按键枚举。
+/// 返回：Windows 虚拟键码；Function 与 Unknown 返回 None。
+/// 说明：返回的是 VK，后续由 keymap 再转成 HID 用法码；左右修饰键
+/// 在这里就能区分。
 pub fn key_to_vk(key: Key) -> Option<u16> {
     let vk = match key {
         Key::Alt => 0x12,
@@ -128,6 +138,8 @@ pub fn key_to_vk(key: Key) -> Option<u16> {
 }
 
 /// 鼠标按键映射到 CH9329 按键位。
+///
+/// 返回：左 0x01、右 0x02、中 0x04；未知按键返回 None。
 pub fn button_to_ch9329(button: Button) -> Option<u8> {
     match button {
         Button::Left => Some(0x01),
@@ -138,6 +150,11 @@ pub fn button_to_ch9329(button: Button) -> Option<u8> {
 }
 
 /// 把 rdev 事件转成 HookEvent，不关心的返回 None。
+///
+/// 参数：event rdev 原始事件。
+/// 返回：按键/鼠标键/移动/滚轮映射为对应 HookEvent；无法映射的按键
+/// （如 Function）返回 None，调用方应把它当作“本机继续处理”。
+/// 说明：只读事件，不改变任何状态。
 pub fn convert_event(event: &Event) -> Option<HookEvent> {
     match event.event_type {
         EventType::KeyPress(key) => key_to_vk(key).map(|vk| HookEvent::Key { vk, pressed: true }),
@@ -156,13 +173,21 @@ pub fn convert_event(event: &Event) -> Option<HookEvent> {
 /// Ctrl+Alt+F12 热键状态：只在按下的边沿触发一次。
 #[derive(Debug, Default)]
 pub struct HotkeyState {
+    /// 任一 Ctrl 是否按住。
     ctrl: bool,
+    /// 任一 Alt 是否按住。
     alt: bool,
+    /// F12 是否按住（用于只在按下边沿触发）。
     f12: bool,
 }
 
 impl HotkeyState {
     /// 处理一个按键事件，返回是否触发“切换输入”热键。
+    ///
+    /// 参数：vk 虚拟键码；pressed 按下为 true，松开为 false。
+    /// 返回：仅在 F12 由松开变为按下、且 Ctrl 与 Alt 同时按住时为 true；
+    /// 长按重复、松开 F12 或修饰键不全都返回 false。
+    /// 副作用：更新内部的 Ctrl/Alt/F12 按住状态，因此必须按事件顺序调用。
     pub fn on_key(&mut self, vk: u16, pressed: bool) -> bool {
         match vk {
             0x11 | 0xA2 | 0xA3 => self.ctrl = pressed,
@@ -182,6 +207,12 @@ impl HotkeyState {
 ///
 /// handler 对每个事件返回 true 表示吞掉并转发到被控机，false 表示本机继续处理。
 /// rdev 的钩子无法卸载，线程会一直运行到进程退出。
+///
+/// 参数：handler 事件回调，必须 Send 且活得和线程一样久。
+/// 返回：成功时为钩子线程的 JoinHandle；线程创建失败返回 io::Error。
+/// 说明：线程名为 kvm-input-hook；钩子安装失败（如缺少权限）只记录
+/// log::error，不会让线程 panic，因此句柄正常结束也可能意味着钩子没装上。
+/// 钩子线程会持续捕获全系统输入，属于高权限操作。
 pub fn spawn_grab<F>(handler: F) -> std::io::Result<std::thread::JoinHandle<()>>
 where
     F: Fn(&Event) -> bool + Send + 'static,
@@ -201,6 +232,9 @@ where
         })
 }
 
+// 测试集：rdev→VK→CH9329 的映射与热键状态机。
+// 覆盖：字母/数字/特殊键/小键盘/修饰键的 VK、未知键忽略、Ctrl+Alt+F12
+// 只在按下边沿触发一次、鼠标按键位、rdev 事件到 HookEvent 的转换。
 #[cfg(test)]
 mod tests {
     use super::*;

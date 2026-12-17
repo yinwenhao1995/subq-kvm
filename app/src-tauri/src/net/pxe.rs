@@ -1,9 +1,15 @@
 //! 网络启动（PXE）：最小 DHCP + TFTP 服务，配合已有 HTTP 文件服务。
+//!
+//! 前半部分是纯编解码（DHCP 选项、地址分配、TFTP 包），后半部分 PxeServer
+//! 在后台线程里真正监听 UDP 67/69。只实现 PXE 引导所需的最小子集：
+//! DISCOVER→OFFER、REQUEST→ACK、RRQ 读文件，不做租约管理、不落盘租约表。
+//! 绑定 67/69 属于特权端口，通常需要管理员权限。
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
 /// DHCP 魔数。
+/// 它是 options 字段的固定起始标记（报文第 236..240 字节）。
 const MAGIC_COOKIE: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
 
 /// PXE/DHCP 服务配置。
@@ -11,23 +17,36 @@ const MAGIC_COOKIE: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
 pub struct PxeConfig {
     /// 本机（控制端）在直连链路上的地址。
     pub server_ip: Ipv4Addr,
+    /// 可分配地址池的起始地址（含）。
     pub pool_start: Ipv4Addr,
+    /// 可分配地址池的结束地址（含）。
     pub pool_end: Ipv4Addr,
     /// 引导文件名（相对 TFTP 根目录，如 ipxe.efi）。
     pub boot_file: String,
+    /// 租约秒数，原样写入 DHCP 选项 51。
     pub lease_secs: u32,
 }
 
 /// 解析出来的 DHCP 请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DhcpRequest {
+    /// DHCP 消息类型：1=DISCOVER，3=REQUEST（其余类型被服务忽略）。
     pub message_type: u8,
+    /// 事务 id，响应必须回显。
     pub xid: u32,
+    /// 客户端 MAC（chaddr 前 6 字节）。
     pub mac: [u8; 6],
+    /// 选项 60 的厂商类标识（如 "PXEClient"）；无则 None。
     pub vendor: Option<String>,
 }
 
 /// 解析 DHCP 选项为 map。
+///
+/// 参数：data 从 options 字段开始的字节。
+/// 返回：选项码到原始值的映射；遇到 255 结束，0 为填充被跳过。
+/// 边界：选项声明长度超出数据时返回 None；重复选项后者覆盖前者；
+/// 没有结束符也会解析到数据末尾。
+/// 不做长度合法性校验（如 53 应为 1 字节），由调用方检查。
 pub fn parse_options(data: &[u8]) -> Option<BTreeMap<u8, Vec<u8>>> {
     let mut map = BTreeMap::new();
     let mut index = 0;
@@ -50,6 +69,12 @@ pub fn parse_options(data: &[u8]) -> Option<BTreeMap<u8, Vec<u8>>> {
 }
 
 /// 解析 DHCP 请求（DISCOVER/REQUEST）。
+///
+/// 参数：data 完整的 UDP 负载。
+/// 返回：解析出的请求；长度不足 240、op 不是 1（BOOTREQUEST）、魔数不符、
+/// 选项残缺或缺少消息类型（选项 53）时返回 None。
+/// 说明：只读取 xid、chaddr 与选项 53/60；vendor 用有损 UTF-8 转换，
+/// 非法字节会被替换而不是报错。
 pub fn parse_dhcp(data: &[u8]) -> Option<DhcpRequest> {
     if data.len() < 240 || data[0] != 1 {
         return None;
@@ -74,6 +99,13 @@ pub fn parse_dhcp(data: &[u8]) -> Option<DhcpRequest> {
 }
 
 /// 构造 DHCP 响应（message_type: 2=OFFER, 5=ACK）。
+///
+/// 参数：request 用来回显 xid/MAC 的原始请求；config 服务配置；
+/// assigned 分配给客户端的地址；message_type 响应类型。
+/// 返回：240 字节固定头 + 选项 + 结束符的完整报文。
+/// 说明：固定设置广播标志（bootp flags=0x8000），因此在同一链路上不需要
+/// giaddr；子网掩码固定 /24，网关/DNS/TFTP 服务器都指向 server_ip，
+/// 选项 67 给引导文件名。不做租约时间递减，也不检查 assigned 是否在池内。
 pub fn build_reply(
     request: &DhcpRequest,
     config: &PxeConfig,
@@ -112,6 +144,12 @@ pub fn build_reply(
 }
 
 /// 按 MAC 在地址池里稳定分配地址。
+///
+/// 参数：mac 客户端地址；config 地址池配置。
+/// 返回：池内地址。同一 MAC 总是得到同一地址，不同 MAC 可能碰撞。
+/// 边界：pool_end 小于 pool_start 时直接返回 pool_start；MAC 之和用
+/// 31 进制滚动哈希，计算全程 wrapping，不会溢出 panic。
+/// 说明：无租约记录，也不检测地址是否已被占用。
 pub fn assign_ip(mac: [u8; 6], config: &PxeConfig) -> Ipv4Addr {
     let start = u32::from(config.pool_start);
     let end = u32::from(config.pool_end);
@@ -126,6 +164,10 @@ pub fn assign_ip(mac: [u8; 6], config: &PxeConfig) -> Ipv4Addr {
 }
 
 /// 解析 TFTP 读请求，返回（文件名, 传输模式）。
+///
+/// 返回：opcode 为 1 且文件名、模式都非空时的二元组；写请求、非零
+/// 终止的畸形包或空字段返回 None。
+/// 说明：模式（octet/netascii）只解析不校验，服务端一律按二进制传输。
 pub fn parse_rrq(data: &[u8]) -> Option<(String, String)> {
     if data.len() < 4 || data[..2] != [0, 1] {
         return None;
@@ -140,6 +182,9 @@ pub fn parse_rrq(data: &[u8]) -> Option<(String, String)> {
 }
 
 /// TFTP DATA 包。
+///
+/// 参数：block 块号（从 1 开始）；payload 本块数据（最多 512 字节）。
+/// 返回：opcode 3 + 块号 + 数据。最后一包允许小于 512 字节作为结束标志。
 pub fn build_data(block: u16, payload: &[u8]) -> Vec<u8> {
     let mut packet = vec![0, 3];
     packet.extend_from_slice(&block.to_be_bytes());
@@ -148,11 +193,17 @@ pub fn build_data(block: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 /// TFTP ACK 包。
+///
+/// 参数：block 要确认的块号。
+/// 返回：opcode 4 + 大端块号的 4 字节包。
 pub fn build_ack(block: u16) -> Vec<u8> {
     vec![0, 4, (block >> 8) as u8, block as u8]
 }
 
 /// TFTP ERROR 包。
+///
+/// 参数：code 错误码（1=文件不存在，2=访问违规）；message 说明文本。
+/// 返回：opcode 5 + 错误码 + 文本 + 0 终止符。
 pub fn build_error(code: u16, message: &str) -> Vec<u8> {
     let mut packet = vec![0, 5];
     packet.extend_from_slice(&code.to_be_bytes());
@@ -169,12 +220,20 @@ use std::time::Duration;
 
 /// 运行中的 PXE 服务（DHCP + TFTP）。
 pub struct PxeServer {
+    /// 停止标志，两个线程每轮循环都检查一次。
     stop: Arc<AtomicBool>,
+    /// DHCP 与 TFTP 两个后台线程的句柄。
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl PxeServer {
     /// 启动 DHCP（UDP 67）与 TFTP（UDP 69）服务。
+    ///
+    /// 参数：config 地址池与引导文件；tftp_root 引导文件所在目录。
+    /// 返回：持有线程的服务器句柄；drop 不会停止线程，必须显式 stop。
+    /// 错误：端口被占用或无权限时返回中文错误文本。
+    /// 副作用：独占绑定两个特权端口并常驻两个线程；套接字读超时 500ms，
+    /// 线程靠它定期检查停止标志。任何发送失败都被忽略，不重试。
     pub fn start(config: PxeConfig, tftp_root: PathBuf) -> Result<Self, String> {
         let dhcp = UdpSocket::bind("0.0.0.0:67")
             .map_err(|error| format!("绑定 DHCP 67 失败（可能被占用）: {error}"))?;
@@ -265,6 +324,9 @@ impl PxeServer {
     }
 
     /// 停止服务并等待线程退出。
+    ///
+    /// 置停止标志后 join 全部线程，最长约等待一个 500ms 超时周期。
+    /// 可重复调用：线程已被 drain 掉后只再置一次标志，不阻塞。
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         for thread in self.threads.drain(..) {
@@ -274,6 +336,10 @@ impl PxeServer {
 }
 
 /// 把 TFTP 文件名限制在根目录内。
+///
+/// 参数：root 根目录；name 客户端请求的文件名。
+/// 返回：拼接后的路径；绝对路径、含 ".." 或盘符前缀时返回 None。
+/// 说明：逐段只接受普通组件，"." 被忽略，因此无法逃出根目录。
 fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
     let mut path = PathBuf::from(root);
     for component in Path::new(name).components() {
@@ -286,6 +352,9 @@ fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+// 测试集：DHCP/TFTP 编解码、地址分配与路径限制。
+// 覆盖：DISCOVER 解析、非 DHCP 报文拒绝、OFFER 回显与 PXE 选项、
+// 地址池内稳定分配、TFTP 各类包往返、路径穿越被拒。
 #[cfg(test)]
 mod tests {
     use super::*;

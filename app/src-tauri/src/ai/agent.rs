@@ -1,4 +1,8 @@
 //! AI 操作闭环：看画面 → 计划 → 操作 → 复核。
+//!
+//! 本模块不含 IO：它把可用的 KVM 工具描述成 OpenAI function calling
+//! 规格，解析模型的工具调用，并驱动一个多轮循环；真正的截图、点击、
+//! 输入等操作由调用方通过闭包注入，因此便于测试和统一做安全确认。
 
 use serde_json::{json, Value};
 
@@ -7,12 +11,19 @@ use super::client::{AiClient, AiError};
 /// 一次工具调用。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
+    /// 模型给这次调用分配的 id，回填工具结果时必须原样带回。
     pub id: String,
+    /// 工具名（screenshot/click/type_text/press_key/run_ps）。
     pub name: String,
+    /// 已解析的参数对象；参数字符串不是合法 JSON 时为 Null。
     pub arguments: Value,
 }
 
 /// 提供给模型的 KVM 工具（OpenAI function calling 格式）。
+///
+/// 返回：包含 5 个工具定义的 JSON 数组。描述文本会直接给模型看，
+/// 因此用中文写清了各工具的含义与前置条件（如 run_ps 需先配置 WinRM）。
+/// 这只是“告诉模型能做什么”，不包含任何真实执行能力。
 pub fn tool_specs() -> Value {
     json!([
         {"type": "function", "function": {
@@ -53,6 +64,12 @@ pub fn tool_specs() -> Value {
 }
 
 /// 从模型响应里解析工具调用。
+///
+/// 参数：response OpenAI 兼容的完整响应 JSON。
+/// 返回：工具调用列表；没有 tool_calls 或结构不符时返回空向量。
+/// 说明：缺少 id 或 name 的调用被丢弃；arguments 是 JSON 字符串，
+/// 解析失败时退化为 Null 而不是报错，最终由执行方校验参数。
+/// 只读取第一个 choice。
 pub fn parse_tool_calls(response: &Value) -> Vec<ToolCall> {
     response["choices"][0]["message"]["tool_calls"]
         .as_array()
@@ -75,6 +92,9 @@ pub fn parse_tool_calls(response: &Value) -> Vec<ToolCall> {
 }
 
 /// 系统提示词：约束 AI 的操作方式。
+///
+/// 返回：静态中文提示词，要求每次操作后复核、不擅自输入密码或删数据、
+/// 使用目标画面像素坐标，并在结束或卡住时说明结果。
 pub fn system_prompt() -> &'static str {
     "你是 USB KVM 的操作助手。你可以通过工具查看被控机画面并在画面上操作。\
      规则：1) 每次操作后用 screenshot 复核；2) 不要输入密码或删除数据，除非用户明确要求；\
@@ -82,6 +102,14 @@ pub fn system_prompt() -> &'static str {
 }
 
 /// 运行“计划 → 工具 → 复核”的循环，直到模型给出最终答复或轮次用尽。
+///
+/// 参数：client 已配置的 AI 客户端；prompt 用户任务；max_rounds 最多
+/// 请求模型的轮数（至少 1）；execute 真正执行工具调用的异步闭包。
+/// 返回：模型最后的文本答复（可能为空串）。
+/// 错误：HTTP 请求失败返回 AiError；轮次用尽仍只有工具调用时返回
+/// AiError::Unsupported("工具调用轮次用尽")。
+/// 说明：每轮把模型消息与工具结果追加进对话历史；工具执行失败不会中断
+/// 循环，而是把 "错误: ..." 文本回给模型，让它自行纠正。不流式输出。
 pub async fn run_tool_loop<F>(
     client: &AiClient,
     prompt: &str,
@@ -122,6 +150,9 @@ where
     Err(AiError::Unsupported("工具调用轮次用尽"))
 }
 
+// 测试集：工具调用闭环（本地 axum mock，不连真模型）。
+// 覆盖：两轮对话中执行 screenshot 并返回最终回答、工具调用解析、
+// 工具规格的名称与顺序。
 #[cfg(test)]
 mod tests {
     use super::*;
